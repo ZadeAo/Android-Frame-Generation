@@ -49,10 +49,13 @@ using FnReaderSetImageListener = media_status_t (*)(AImageReader*,
                                                     AImageReader_ImageListener*);
 using FnReaderGetWindow = media_status_t (*)(AImageReader*, ANativeWindow**);
 using FnReaderAcquireLatest = media_status_t (*)(AImageReader*, AImage**);
+using FnReaderAcquireNext = media_status_t (*)(AImageReader*, AImage**);
 using FnReaderDelete = void (*)(AImageReader*);
 using FnImageGetHardwareBuffer = media_status_t (*)(const AImage*, AHardwareBuffer**);
 using FnImageGetSize = media_status_t (*)(const AImage*, int32_t*);
+using FnImageGetTimestamp = media_status_t (*)(const AImage*, int64_t*);
 using FnImageDelete = void (*)(AImage*);
+using FnAhbGetId = int (*)(const AHardwareBuffer*, uint64_t*);
 using FnWindowFromSurface = ANativeWindow* (*)(JNIEnv*, jobject);
 using FnWindowRelease = void (*)(ANativeWindow*);
 using FnWindowToSurface = jobject (*)(JNIEnv*, ANativeWindow*);
@@ -62,11 +65,14 @@ struct AndroidApi {
     FnReaderSetImageListener setImageListener = nullptr;
     FnReaderGetWindow getWindow = nullptr;
     FnReaderAcquireLatest acquireLatestImage = nullptr;
+    FnReaderAcquireNext acquireNextImage = nullptr;
     FnReaderDelete deleteReader = nullptr;
     FnImageGetHardwareBuffer getHardwareBuffer = nullptr;
     FnImageGetSize getWidth = nullptr;
     FnImageGetSize getHeight = nullptr;
+    FnImageGetTimestamp getTimestamp = nullptr;
     FnImageDelete deleteImage = nullptr;
+    FnAhbGetId ahbGetId = nullptr;
     FnWindowFromSurface windowFromSurface = nullptr;
     FnWindowRelease windowRelease = nullptr;
     FnWindowToSurface windowToSurface = nullptr;
@@ -92,13 +98,19 @@ const AndroidApi& android_api() {
             reinterpret_cast<FnReaderGetWindow>(load(md, "AImageReader_getWindow"));
         api.acquireLatestImage = reinterpret_cast<FnReaderAcquireLatest>(
             load(md, "AImageReader_acquireLatestImage"));
+        api.acquireNextImage = reinterpret_cast<FnReaderAcquireNext>(
+            load(md, "AImageReader_acquireNextImage"));
         api.deleteReader =
             reinterpret_cast<FnReaderDelete>(load(md, "AImageReader_delete"));
         api.getHardwareBuffer = reinterpret_cast<FnImageGetHardwareBuffer>(
             load(md, "AImage_getHardwareBuffer"));
         api.getWidth = reinterpret_cast<FnImageGetSize>(load(md, "AImage_getWidth"));
         api.getHeight = reinterpret_cast<FnImageGetSize>(load(md, "AImage_getHeight"));
+        api.getTimestamp = reinterpret_cast<FnImageGetTimestamp>(
+            load(md, "AImage_getTimestamp"));
         api.deleteImage = reinterpret_cast<FnImageDelete>(load(md, "AImage_delete"));
+        // AHardwareBuffer_getId is API 31+; optional, pointer fallback below.
+        api.ahbGetId = reinterpret_cast<FnAhbGetId>(load(an, "AHardwareBuffer_getId"));
         api.windowFromSurface =
             reinterpret_cast<FnWindowFromSurface>(load(an, "ANativeWindow_fromSurface"));
         api.windowRelease =
@@ -106,7 +118,7 @@ const AndroidApi& android_api() {
         api.windowToSurface =
             reinterpret_cast<FnWindowToSurface>(load(an, "ANativeWindow_toSurface"));
         api.ok = api.newWithUsage && api.setImageListener && api.getWindow &&
-                 api.acquireLatestImage && api.deleteReader && api.getHardwareBuffer &&
+                 api.acquireNextImage && api.deleteReader && api.getHardwareBuffer &&
                  api.getWidth && api.getHeight && api.deleteImage &&
                  api.windowFromSurface && api.windowRelease && api.windowToSurface;
         if (!api.ok) LOGE("libmediandk/libandroid lacks required symbols (API < 26?)");
@@ -157,6 +169,50 @@ void fx_delete_global_ref(jobject& ref) {
 bool is_srgb_format(VkFormat f) {
     return f == VK_FORMAT_R8G8B8A8_SRGB || f == VK_FORMAT_B8G8R8A8_SRGB ||
            f == VK_FORMAT_A8B8G8R8_SRGB_PACK32;
+}
+
+// Cheap 32x48 pixel-grid hash used to drop duplicate virtual-display compositions.
+// A virtual display can compose at its own refresh cadence while the target app renders
+// slower (or presents identical buffers); feeding those duplicates to Frayxel makes the
+// measured frame interval and generated-frame count wrong. Mirrors the LSFG path's
+// duplicate filter. Returns 0 when the buffer cannot be CPU-locked (dedupe disabled).
+uint32_t hash_ahb(AHardwareBuffer* ahb, bool& lockOk) {
+    lockOk = false;
+    if (!ahb) return 0;
+    AHardwareBuffer_Desc desc{};
+    AHardwareBuffer_describe(ahb, &desc);
+    if (desc.width == 0 || desc.height == 0) return 0;
+    void* ptr = nullptr;
+    if (AHardwareBuffer_lock(ahb, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN, -1, nullptr, &ptr) != 0 ||
+        !ptr) {
+        return 0;
+    }
+    lockOk = true;
+    const uint8_t* base = static_cast<const uint8_t*>(ptr);
+    constexpr int kGridW = 32, kGridH = 48;
+    uint32_t hash = 2166136261u;
+    for (int sy = 0; sy < kGridH; ++sy) {
+        const uint32_t y = kGridH > 1 ? (uint32_t)sy * (desc.height - 1) / (kGridH - 1) : 0;
+        const uint8_t* row = base + (size_t)y * desc.stride * 4;
+        for (int sx = 0; sx < kGridW; ++sx) {
+            const uint32_t x = kGridW > 1 ? (uint32_t)sx * (desc.width - 1) / (kGridW - 1) : 0;
+            const uint8_t* p = row + (size_t)x * 4;
+            const uint32_t v = (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16);
+            hash ^= v;
+            hash *= 16777619u;
+        }
+    }
+    AHardwareBuffer_unlock(ahb, nullptr);
+    return hash ? hash : 1u;
+}
+
+uint64_t ahb_cache_key(AHardwareBuffer* ahb) {
+    const auto& aa = android_api();
+    if (aa.ahbGetId && ahb) {
+        uint64_t id = 0;
+        if (aa.ahbGetId(ahb, &id) == 0 && id != 0) return id;
+    }
+    return reinterpret_cast<uint64_t>(ahb);
 }
 
 }  // namespace
@@ -218,7 +274,7 @@ struct FxPipeline {
     AImageReader_ImageListener listener_{};
     std::mutex image_mu;
     std::condition_variable image_cv;
-    bool image_available = false;
+    int images_ready = 0;
 
     // 线程
     std::mutex control_mu;
@@ -239,6 +295,24 @@ struct FxPipeline {
     int fx_fail_mode = -1;
     int fx_err_logs = 0;
     uint64_t fx_last_ts = 0;
+    uint32_t last_frame_hash = 0;
+    bool dedupe_warned = false;
+
+    // AHardwareBuffer -> VkImage 导入缓存：ImageReader 只循环复用少量 buffer，
+    // 缓存后无需每帧 vkCreateImage/AllocateMemory/DestroyImage。
+    struct ImportedAhb {
+        uint64_t key = 0;
+        int32_t width = 0;
+        int32_t height = 0;
+        VkImage image = VK_NULL_HANDLE;
+        VkDeviceMemory mem = VK_NULL_HANDLE;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        uint64_t lastUse = 0;
+        AHardwareBuffer* ahb = nullptr;  // cache owns one AHardwareBuffer reference
+    };
+    static constexpr size_t kImportCacheCap = 10;
+    std::vector<ImportedAhb> import_cache;
+    uint64_t import_tick = 0;
 
     // Java 侧失败回调：渲染线程无法继续采集/呈现时通知 Java 回退直连输出
     jobject failure_cb = nullptr;
@@ -908,10 +982,12 @@ struct FxPipeline {
     bool create_reader() {
         const auto& aa = android_api();
         if (!aa.ok) return false;
-        const uint32_t maxImages = 4;
+        const uint32_t maxImages = 5;
         media_status_t st = aa.newWithUsage(
             (int32_t)width, (int32_t)height, AIMAGE_FORMAT_RGBA_8888,
-            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, (int32_t)maxImages, &reader);
+            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT |
+                AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+            (int32_t)maxImages, &reader);
         if (st != AMEDIA_OK || !reader) {
             LOGE("AImageReader_newWithUsage failed: %d", (int)st);
             reader = nullptr;
@@ -929,7 +1005,7 @@ struct FxPipeline {
             auto* p = static_cast<FxPipeline*>(ctx);
             {
                 std::lock_guard<std::mutex> lk(p->image_mu);
-                p->image_available = true;
+                if (p->images_ready < 16) ++p->images_ready;
             }
             p->image_cv.notify_all();
         };
@@ -1144,13 +1220,77 @@ struct FxPipeline {
         return true;
     }
 
-    bool present_frame(int desc_index) {
+    void destroy_imported(ImportedAhb& e) {
+        if (dev) {
+            if (e.image) vk.DestroyImage(dev, e.image, nullptr);
+            if (e.mem) vk.FreeMemory(dev, e.mem, nullptr);
+        }
+        if (e.ahb) {
+            AHardwareBuffer_release(e.ahb);
+            e.ahb = nullptr;
+        }
+        e.image = VK_NULL_HANDLE;
+        e.mem = VK_NULL_HANDLE;
+    }
+
+    void flush_import_cache() {
+        for (auto& e : import_cache) destroy_imported(e);
+        import_cache.clear();
+        import_tick = 0;
+    }
+
+    bool acquire_import_ahb(AHardwareBuffer* ahb, int32_t w, int32_t h,
+                            VkImage& outImg, VkFormat& outFmt) {
+        const uint64_t key = ahb_cache_key(ahb);
+        for (size_t i = 0; i < import_cache.size(); ++i) {
+            auto& e = import_cache[i];
+            if (e.key != key) continue;
+            if (e.width == w && e.height == h && e.image != VK_NULL_HANDLE) {
+                e.lastUse = ++import_tick;
+                outImg = e.image;
+                outFmt = e.format;
+                return true;
+            }
+            // Same AHB id but different geometry (should not happen): rebuild.
+            destroy_imported(e);
+            import_cache.erase(import_cache.begin() + (std::ptrdiff_t)i);
+            break;
+        }
+        ImportedAhb fresh{};
+        fresh.key = key;
+        fresh.width = w;
+        fresh.height = h;
+        if (!import_ahb(ahb, fresh.image, fresh.mem, fresh.format, w, h)) {
+            return false;
+        }
+        AHardwareBuffer_acquire(ahb);
+        fresh.ahb = ahb;
+        fresh.lastUse = ++import_tick;
+        if (import_cache.size() >= kImportCacheCap) {
+            size_t lru = 0;
+            for (size_t i = 1; i < import_cache.size(); ++i) {
+                if (import_cache[i].lastUse < import_cache[lru].lastUse) lru = i;
+            }
+            destroy_imported(import_cache[lru]);
+            import_cache.erase(import_cache.begin() + (std::ptrdiff_t)lru);
+        }
+        import_cache.push_back(fresh);
+        outImg = fresh.image;
+        outFmt = fresh.format;
+        return true;
+    }
+
+    bool present_frame(int desc_index, double* acquire_wait_s = nullptr) {
         if (!swapchain || desc_index < 0 || desc_index >= kDescCount) return false;
         VkSemaphore sem_acq = sem_acquire[acquire_idx % kAcquireSemCount];
         acquire_idx = (acquire_idx + 1) % 1000000;
         uint32_t idx = 0;
+        const uint64_t acq_t0 = mono_ns();
         VkResult ar = vk.AcquireNextImageKHR(dev, swapchain, 500000000ull, sem_acq,
                                              VK_NULL_HANDLE, &idx);
+        if (acquire_wait_s) {
+            *acquire_wait_s = (double)(mono_ns() - acq_t0) * 1e-9;
+        }
         if (ar != VK_SUCCESS && ar != VK_SUBOPTIMAL_KHR) {
             if (ar != VK_ERROR_OUT_OF_DATE_KHR) LOGE("AcquireNextImage failed %d", ar);
             return false;
@@ -1218,6 +1358,7 @@ struct FxPipeline {
         double base_time = 0.0;
         uint64_t last_arrival = 0;
         bool prev_enabled = false;
+        int prev_mode = -1;
         bool need_reset = true;
         bool first_frame = true;
         int cap_k = 0;
@@ -1225,6 +1366,18 @@ struct FxPipeline {
         uint64_t frame_id = 0;
         int capture_fail_streak = 0;
         int present_fail_streak = 0;
+        // acquireNextImage queue control: drop frames that waited too long in the reader queue.
+        bool ts_clock_mismatch = false;
+        uint32_t stale_logs = 0;
+        // Display backpressure adaptive pacing (vka_fg_pace_step 思路):
+        //  - 用 AcquireNextImageKHR 阻塞时长判断显示侧队列已满；
+        //  - 从到达间隔中扣除 acquire 阻塞时间，避免 EMA 被延迟污染形成正反馈；
+        //  - 用 AIMD 上限 ng_limit 逐步减少生成帧，稳定后再缓慢恢复。
+        int bp_limit = kOutCount;        // max generated frames per source frame
+        double last_cycle_acq_s = 0.0;   // accumulated present acquire block in previous cycle
+        int last_cycle_ng = 0;           // generated frames actually presented in previous cycle
+        uint64_t bp_stable_since = 0;
+        uint64_t bp_last_log_ns = 0;
         const auto& aa = android_api();
         // 渲染线程绑定自己的 Frayxel Vulkan 入口表（thread_local，按本管线设备解析）
         bind_fx_host();
@@ -1235,13 +1388,17 @@ struct FxPipeline {
             {
                 std::unique_lock<std::mutex> lk(image_mu);
                 image_cv.wait_for(lk, std::chrono::milliseconds(20), [&] {
-                    return !running.load(std::memory_order_relaxed) || image_available;
+                    return !running.load(std::memory_order_relaxed) || images_ready > 0;
                 });
-                image_available = false;
                 if (!running.load(std::memory_order_relaxed)) break;
                 if (!reader) break;
-                media_status_t st = aa.acquireLatestImage(reader, &image);
-                if (st != AMEDIA_OK || !image) continue;
+                if (images_ready > 0) --images_ready;
+                // 顺序取最旧的排队帧以保证插帧时序连续；队列阻塞由时间戳丢旧帧控制。
+                media_status_t st = aa.acquireNextImage(reader, &image);
+                if (st != AMEDIA_OK || !image) {
+                    images_ready = 0;
+                    continue;
+                }
             }
             // 新输入 reader 已出帧，说明 mpv 已切到新 wid，可立即回收旧 reader
             cleanup_retired_reader(true);
@@ -1261,8 +1418,28 @@ struct FxPipeline {
                 imgW = width;
                 imgH = height;
             }
-            const uint64_t now = mono_ns();
-            const double arrival = (double)now * 1e-9;
+            // Bound input queue latency when the render thread falls behind.
+            if (!ts_clock_mismatch && aa.getTimestamp) {
+                int64_t ts = 0;
+                if (aa.getTimestamp(image, &ts) == AMEDIA_OK && ts > 0) {
+                    const int64_t age = (int64_t)mono_ns() - ts;
+                    if (age > 5000000000LL || age < -5000000000LL) {
+                        ts_clock_mismatch = true;
+                        LOGW("Image timestamp clock mismatch (age %.1f ms); stale-frame drop disabled",
+                             age * 1e-6);
+                    } else {
+                        const double max_age = std::max(0.10, interval * 3.0);
+                        if ((double)age * 1e-9 > max_age) {
+                            aa.deleteImage(image);
+                            if (stale_logs++ < 5) {
+                                LOGW("dropped stale queued frame (age %.1f ms, budget %.1f ms)",
+                                     age * 1e-6, max_age * 1e3);
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
             const bool enabled = g_enabled.load(std::memory_order_relaxed);
             const int mult = std::clamp(g_mult.load(std::memory_order_relaxed), 2, 6);
             const int mode = std::clamp(g_mode.load(std::memory_order_relaxed), 0, 2);
@@ -1274,11 +1451,65 @@ struct FxPipeline {
                 last_arrival = 0;
                 need_reset = true;
                 first_frame = true;
+                last_frame_hash = 0;
+                bp_limit = kOutCount;
+                last_cycle_acq_s = 0.0;
+                last_cycle_ng = 0;
+                bp_stable_since = 0;
                 if (!enabled) destroy_fx_stream();
                 prev_enabled = enabled;
             }
+            if (mode != prev_mode) {
+                prev_mode = mode;
+                bp_limit = kOutCount;
+                bp_stable_since = 0;
+            }
+            // Drop duplicate compositions before they advance the arrival clock or Frayxel history.
+            if (enabled) {
+                bool lockOk = false;
+                const uint32_t hash = hash_ahb(ahb, lockOk);
+                if (!lockOk && !dedupe_warned) {
+                    dedupe_warned = true;
+                    LOGW("capture buffers are not CPU-lockable; duplicate filtering disabled");
+                }
+                if (lockOk && hash != 0) {
+                    if (hash == last_frame_hash) {
+                        aa.deleteImage(image);
+                        continue;
+                    }
+                    last_frame_hash = hash;
+                }
+            }
+            const uint64_t now = mono_ns();
+            const double arrival = (double)now * 1e-9;
             if (enabled && last_arrival) {
-                const double dt = (double)(now - last_arrival) * 1e-9;
+                const double raw_dt = (double)(now - last_arrival) * 1e-9;
+                const double acq_thresh = 0.5 / (double)refresh;
+                const bool throttled = last_cycle_acq_s >= acq_thresh;
+                double dt = raw_dt;
+                if (throttled) {
+                    // 显示侧 FIFO 满导致 Acquire 阻塞，到达间隔被延迟污染：
+                    // 扣除阻塞时间恢复真实源帧间隔，避免 EMA 膨胀造成错误降速。
+                    const double block = std::min(last_cycle_acq_s, raw_dt * 0.8);
+                    dt = std::max(0.0005, raw_dt - block);
+                    if (last_cycle_ng > 0 && bp_limit > last_cycle_ng - 1) {
+                        bp_limit = std::max(0, last_cycle_ng - 1);
+                        if (now - bp_last_log_ns > 500000000ull) {
+                            bp_last_log_ns = now;
+                            LOGI("Frayxel backpressure: acq %.1f ms, interval %.1f -> %.1f ms, ng_limit %d",
+                                 last_cycle_acq_s * 1e3, raw_dt * 1e3, dt * 1e3, bp_limit);
+                        }
+                    }
+                    bp_stable_since = 0;
+                } else if (enabled) {
+                    if (bp_stable_since == 0) {
+                        bp_stable_since = now;
+                    } else if (bp_limit < kOutCount && now - bp_stable_since >= 2000000000ull) {
+                        ++bp_limit;
+                        bp_stable_since = now;
+                        LOGI("Frayxel pacing recovered: ng_limit -> %d", bp_limit);
+                    }
+                }
                 if (dt > 0.0005) {
                     if (interval > 0 && dt > std::max(0.25, interval * 2.5)) {
                         need_reset = true;
@@ -1289,6 +1520,8 @@ struct FxPipeline {
                     }
                     if (interval > 0.25) interval = 0.25;
                 }
+            } else if (enabled) {
+                bp_stable_since = now;
             }
             last_arrival = now;
 
@@ -1298,16 +1531,16 @@ struct FxPipeline {
                 double n = interval * (double)refresh;
                 int fit = n < 1.9 ? 0 : (int)(n + 0.1) - 1;
                 if (fit < 0) fit = 0;
-                ng_req = std::min({mult - 1, fit, kOutCount});
+                ng_req = std::min({mult - 1, fit, kOutCount, bp_limit});
+                if (ng_req < 0) ng_req = 0;
             }
             const bool use_record = enabled && fx_stream != nullptr;
             const int k = cap_k;
             cap_k = (cap_k + 1) % kCapCount;
 
             VkImage ext_img = VK_NULL_HANDLE;
-            VkDeviceMemory ext_mem = VK_NULL_HANDLE;
             VkFormat ext_fmt = VK_FORMAT_UNDEFINED;
-            if (!import_ahb(ahb, ext_img, ext_mem, ext_fmt, imgW, imgH)) {
+            if (!acquire_import_ahb(ahb, imgW, imgH, ext_img, ext_fmt)) {
                 aa.deleteImage(image);
                 if (++capture_fail_streak >= 3) {
                     LOGE("capture failed %d times, asking Java to fall back", capture_fail_streak);
@@ -1448,14 +1681,15 @@ struct FxPipeline {
                     }
                 }
             }
-            vk.DestroyImage(dev, ext_img, nullptr);
-            vk.FreeMemory(dev, ext_mem, nullptr);
             aa.deleteImage(image);
             if (fatal_error) break;
             if (!fence_wait_ok) continue;
 
+            double cycle_acq_s = 0.0;
+            int presented_ng = 0;
             if (!enabled) {
-                if (present_frame(k)) {
+                double acq = 0.0;
+                if (present_frame(k, &acq)) {
                     present_fail_streak = 0;
                 } else if (++present_fail_streak >= 15) {
                     LOGE("present failed %d times, asking Java to fall back",
@@ -1463,7 +1697,10 @@ struct FxPipeline {
                     notify_failure();
                     break;
                 }
+                cycle_acq_s += acq;
                 base_time = 0.0;
+                last_cycle_ng = 0;
+                last_cycle_acq_s = cycle_acq_s;
             } else {
                 const double hold = interval > 0 ? interval / (double)(ng_actual + 1) : 0.0;
                 // 时间轴以「到达时刻」为锚：上一批的排定结束时间 ≈ 本帧到达时刻；
@@ -1478,28 +1715,35 @@ struct FxPipeline {
                     ++step;
                     uint64_t due = (uint64_t)((base_time + step * hold) * 1e9);
                     if (!sleep_until_ns(due, running)) break;
-                    if (present_frame(kCapCount + i)) {
+                    double acq = 0.0;
+                    if (present_frame(kCapCount + i, &acq)) {
                         present_fail_streak = 0;
+                        ++presented_ng;
                     } else if (++present_fail_streak >= 15) {
+                        cycle_acq_s += acq;
                         LOGE("present failed %d times, asking Java to fall back",
                              present_fail_streak);
                         notify_failure();
                         break;
                     }
+                    cycle_acq_s += acq;
                 }
                 if (present_fail_streak >= 15) break;
                 if (running.load(std::memory_order_relaxed)) {
                     uint64_t due =
                         (uint64_t)((base_time + (ng_actual + 1) * hold) * 1e9);
                     if (sleep_until_ns(due, running)) {
-                        if (present_frame(k)) {
+                        double acq = 0.0;
+                        if (present_frame(k, &acq)) {
                             present_fail_streak = 0;
                         } else if (++present_fail_streak >= 15) {
+                            cycle_acq_s += acq;
                             LOGE("present failed %d times, asking Java to fall back",
                                  present_fail_streak);
                             notify_failure();
                             break;
                         }
+                        cycle_acq_s += acq;
                     }
                 }
                 if (present_fail_streak >= 15) break;
@@ -1507,6 +1751,8 @@ struct FxPipeline {
                 const double after = (double)mono_ns() * 1e-9;
                 base_time = sched_end;
                 if (base_time < after - 0.015) base_time = after;
+                last_cycle_ng = presented_ng;
+                last_cycle_acq_s = cycle_acq_s;
             }
             first_frame = false;
             if (use_record && staged) need_reset = false;
@@ -1524,6 +1770,7 @@ struct FxPipeline {
         const auto& aa = android_api();
         if (dev && vk.DeviceWaitIdle) vk.DeviceWaitIdle(dev);
         destroy_fx_stream();
+        flush_import_cache();
         if (reader) {
             if (aa.ok && aa.setImageListener) aa.setImageListener(reader, nullptr);
             if (keep_retired_reader) {
@@ -1600,8 +1847,10 @@ struct FxPipeline {
         fx_fail_w = fx_fail_h = 0;
         fx_fail_mode = -1;
         fx_err_logs = 0;
-        image_available = false;
+        images_ready = 0;
         fx_last_ts = 0;
+        last_frame_hash = 0;
+        dedupe_warned = false;
         failure_notified = false;
     }
 };

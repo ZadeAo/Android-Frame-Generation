@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -48,11 +49,13 @@ class SessionActivity : Activity() {
     private var lastGraphSerial = 0L
     private var runningMain = false
     private var vsyncCallback: Choreographer.FrameCallback? = null
+    private var targetRefreshHz: Float = 0f
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        configureHighRefreshRate()
         enterImmersive()
 
         val prefs = LsfgPreferences(this)
@@ -161,6 +164,38 @@ class SessionActivity : Activity() {
         }
     }
 
+    private fun configureHighRefreshRate() {
+        val wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+        @Suppress("DEPRECATION")
+        val display = wm.defaultDisplay
+        val hz = runCatching {
+            display.supportedModes.maxOfOrNull { it.refreshRate } ?: display.refreshRate
+        }.getOrDefault(60f)
+        if (!(hz > 1f)) return
+        targetRefreshHz = hz
+        runCatching {
+            window.attributes = window.attributes.apply { preferredRefreshRate = hz }
+        }
+        if (Build.VERSION.SDK_INT >= 35) {
+            runCatching {
+                window.decorView.setRequestedFrameRate(View.REQUESTED_FRAME_RATE_CATEGORY_HIGH)
+            }
+        }
+    }
+
+    private fun applySurfaceFrameRate(surface: Surface) {
+        if (!(targetRefreshHz > 1f) || !surface.isValid) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            runCatching {
+                surface.setFrameRate(
+                    targetRefreshHz,
+                    Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                    Surface.CHANGE_FRAME_RATE_ALWAYS,
+                )
+            }
+        }
+    }
+
     private fun attachSurface(surface: Surface) {
         val state = VirtualSession.state.value
         val sw = surfaceView.width
@@ -170,6 +205,7 @@ class SessionActivity : Activity() {
         attachedSurface = surface
         attachedW = sw
         attachedH = sh
+        applySurfaceFrameRate(surface)
         VirtualSession.attachOutputSurface(surface, sw, sh)
     }
 
@@ -181,6 +217,7 @@ class SessionActivity : Activity() {
         if (sw > 0 && sh > 0 && (sw != attachedW || sh != attachedH)) {
             attachedW = sw
             attachedH = sh
+            applySurfaceFrameRate(surface)
             VirtualSession.attachOutputSurface(surface, sw, sh)
         }
     }

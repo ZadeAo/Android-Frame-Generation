@@ -164,4 +164,4 @@ set_source_files_properties("${FX_DIR}/vk.cpp" PROPERTIES
     COMPILE_OPTIONS "-O2"
     COMPILE_DEFINITIONS "FXVK_BUILD=1;FX_AUTO_PAN=1;VK_NO_PROTOTYPES=1"
 )
-target_link_libraries(frayxelvideo PRIVATE log dl)
+target_link_libraries(frayxelvideo PRIVATE log dl android)

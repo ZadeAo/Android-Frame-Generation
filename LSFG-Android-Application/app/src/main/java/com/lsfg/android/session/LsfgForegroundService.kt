@@ -362,8 +362,7 @@ class LsfgForegroundService : Service() {
     private fun refreshHzForFrayxel(cfg: LsfgConfig): Float {
         @Suppress("DEPRECATION")
         val display = (getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager).defaultDisplay
-        val raw = if (!cfg.vsyncAlignmentEnabled) 0f
-            else if (cfg.vsyncRefreshOverride.hz > 0) cfg.vsyncRefreshOverride.hz.toFloat()
+        val raw = if (cfg.vsyncRefreshOverride.hz > 0) cfg.vsyncRefreshOverride.hz.toFloat()
             else runCatching { display.supportedModes.maxOfOrNull { it.refreshRate } ?: display.refreshRate }
                 .getOrDefault(60f)
         return if (raw > 1f) raw else 60f
@@ -372,7 +371,7 @@ class LsfgForegroundService : Service() {
     private fun applyFrayxelConfig() {
         if (engine != FrameGenEngine.FRAYXEL || frayxelHandle == 0L) return
         val cfg = LsfgPreferences(this).loadForSession()
-        val enabled = !frayxelBypass && cfg.lsfgEnabled
+        val enabled = !frayxelBypass && (cfg.lsfgEnabled || autoTuneRequested)
         runCatching {
             FrayxelNative.nativeSetConfig(
                 enabled,

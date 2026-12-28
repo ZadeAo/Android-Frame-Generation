@@ -495,7 +495,7 @@ class SettingsDrawerOverlay(
             setTextColor(COLOR_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             typeface = android.graphics.Typeface.create(typeface, android.graphics.Typeface.BOLD)
-            text = "${initial.multiplier}×"
+            text = "${initial.multiplier.coerceIn(2, if (initial.frameGenEngine == FrameGenEngine.FRAYXEL) 6 else 8)}×"
         }
         frameGenSection.addView(
             sliderRow(
