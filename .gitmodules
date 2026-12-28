@@ -1,0 +1,9 @@
+[submodule "pe-parse"]
+	path = lsfg-vk-android/thirdparty/pe-parse
+	url = https://github.com/trailofbits/pe-parse
+[submodule "toml11"]
+	path = lsfg-vk-android/thirdparty/toml11
+	url = https://github.com/ToruNiina/toml11
+[submodule "volk"]
+	path = lsfg-vk-android/thirdparty/volk
+	url = https://github.com/zeux/volk
