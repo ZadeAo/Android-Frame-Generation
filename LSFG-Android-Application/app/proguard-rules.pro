@@ -3,6 +3,7 @@
 # class FQN and every `external fun` must be preserved exactly. RegisterNatives
 # is NOT used.
 -keep class com.lsfg.android.session.NativeBridge { *; }
+-keep class com.lsfg.android.session.FrayxelNative { *; }
 -keepclasseswithmembernames class * {
     native <methods>;
 }
@@ -26,21 +27,21 @@
 -keep class moe.shizuku.** { *; }
 -dontwarn rikka.shizuku.**
 
-# Shizuku spawns ShizukuCaptureUserService in a separate process and instantiates
+# Shizuku spawns ShizukuVirtualDisplayService in a separate process and instantiates
 # it by class name via reflection (Class.forName(...).newInstance()). The class
 # name is also passed to bindUserService through ComponentName, which uses the
 # obfuscated name. Keep both the class and its no-arg constructor verbatim.
--keep class com.lsfg.android.session.ShizukuCaptureUserService { *; }
+-keep class com.lsfg.android.session.ShizukuVirtualDisplayService { *; }
 
 # libsu spawns a remote root process and resolves classes by name across the IPC boundary.
 -keep class com.topjohnwu.superuser.** { *; }
 -keep interface com.topjohnwu.superuser.** { *; }
 -dontwarn com.topjohnwu.superuser.**
 
-# RootCaptureService extends libsu's RootService and is instantiated by name in
-# the spawned root process. Same constraint as ShizukuCaptureUserService.
--keep class com.lsfg.android.session.RootCaptureService { *; }
--keep class com.lsfg.android.session.RootCaptureService$* { *; }
+# RootVirtualDisplayService extends libsu's RootService and is instantiated by name in
+# the spawned root process. Same constraint as ShizukuVirtualDisplayService.
+-keep class com.lsfg.android.session.RootVirtualDisplayService { *; }
+-keep class com.lsfg.android.session.RootVirtualDisplayService$* { *; }
 
 # Compose runtime needs Signature/InnerClasses for state-handling reflection.
 -keepattributes *Annotation*, Signature, InnerClasses, EnclosingMethod, SourceFile, LineNumberTable

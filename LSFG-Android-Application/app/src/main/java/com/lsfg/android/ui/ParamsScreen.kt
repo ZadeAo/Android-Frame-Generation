@@ -60,6 +60,8 @@ import com.lsfg.android.R
 import com.lsfg.android.prefs.CaptureSource
 import com.lsfg.android.prefs.CpuPostProcessingPreset
 import com.lsfg.android.prefs.DrawerEdge
+import com.lsfg.android.prefs.FrameGenEngine
+import com.lsfg.android.prefs.FrayxelMode
 import com.lsfg.android.prefs.GpuPostProcessingMethod
 import com.lsfg.android.prefs.GpuPostProcessingStage
 import com.lsfg.android.prefs.LsfgPreferences
@@ -113,7 +115,94 @@ fun ParamsFrameGenPacingScreen(nav: NavHostController) {
         LsfgCard {
             SectionHeader(eyebrow = stringResource(R.string.section_frame_generation), title = null)
             Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Frame generation engine",
+                style = MaterialTheme.typography.titleMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+            )
+            Spacer(Modifier.height(6.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                FilterChip(
+                    selected = state.frameGenEngine == FrameGenEngine.LSFG,
+                    onClick = {
+                        prefs.setFrameGenEngine(FrameGenEngine.LSFG)
+                        refreshConfigState(prefs)
+                    },
+                    label = { Text("LSFG (Lossless.dll)") },
+                    modifier = Modifier.weight(1f),
+                )
+                FilterChip(
+                    selected = state.frameGenEngine == FrameGenEngine.FRAYXEL,
+                    onClick = {
+                        prefs.setFrameGenEngine(FrameGenEngine.FRAYXEL)
+                        refreshConfigState(prefs)
+                    },
+                    label = { Text("Frayxel (no DLL)") },
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
+            if (state.frameGenEngine == FrameGenEngine.FRAYXEL) {
+                ToggleRow(
+                    icon = Icons.Filled.FlashOn,
+                    title = "Frayxel Frame Gen",
+                    description = "Frayxel optical-flow interpolation. Off = raw passthrough. No Lossless.dll required.",
+                    checked = state.lsfgEnabled,
+                    onCheckedChange = {
+                        prefs.setLsfgEnabled(it)
+                        refreshConfigState(prefs)
+                    },
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Spacer(Modifier.height(8.dp))
+                ValueSlider(
+                    title = stringResource(R.string.param_multiplier),
+                    valueDisplay = "${state.multiplier.coerceIn(2, 6)}×",
+                    description = "Frayxel supports 2×–6×. Number of frames produced per real frame.",
+                    value = state.multiplier.coerceIn(2, 6).toFloat(),
+                    range = 2f..6f,
+                    steps = 3,
+                    leadingIcon = Icons.Filled.Timeline,
+                    onValueChange = {
+                        prefs.setMultiplier(it.toInt().coerceIn(2, 6))
+                        refreshConfigState(prefs)
+                    },
+                )
+                Spacer(Modifier.height(8.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                Text(
+                    text = "Synthesis mode",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.padding(top = 10.dp),
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                    listOf(
+                        FrayxelMode.STANDARD to "Standard",
+                        FrayxelMode.BALANCED to "Balanced",
+                        FrayxelMode.PERFORMANCE to "Performance",
+                    ).forEach { (mode, label) ->
+                        FilterChip(
+                            selected = state.frayxelMode == mode,
+                            onClick = {
+                                prefs.setFrayxelMode(mode)
+                                refreshConfigState(prefs)
+                            },
+                            label = { Text(label) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
+                }
+                Spacer(Modifier.height(6.dp))
+                Text(
+                    text = "Standard: best quality · Balanced: lower luminance bandwidth · Performance: half-resolution optical flow, fastest. Changes apply live during a session.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            } else {
             ToggleRow(
                 icon = Icons.Filled.FlashOn,
                 title = "LSFG Frame Gen",
@@ -218,6 +307,7 @@ fun ParamsFrameGenPacingScreen(nav: NavHostController) {
                         prefs.useLsfg4 = it
                     },
                 )
+            }
             }
         }
 

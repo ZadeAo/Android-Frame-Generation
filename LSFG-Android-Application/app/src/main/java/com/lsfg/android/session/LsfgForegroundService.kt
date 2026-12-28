@@ -11,7 +11,9 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Display
+import android.view.Surface
 import androidx.core.app.NotificationCompat
 import com.lsfg.android.R
 import com.lsfg.android.autotune.AutoTuneController
@@ -19,6 +21,8 @@ import com.lsfg.android.benchmark.BenchmarkController
 import com.lsfg.android.benchmark.BenchmarkLogWriter
 import com.lsfg.android.prefs.AppPresets
 import com.lsfg.android.prefs.CaptureSource
+import com.lsfg.android.prefs.FrameGenEngine
+import com.lsfg.android.prefs.LsfgConfig
 import com.lsfg.android.prefs.LsfgPreferences
 import com.lsfg.android.prefs.PacingDefaults
 import com.lsfg.android.prefs.VirtualDisplaySizes
@@ -47,9 +51,11 @@ class LsfgForegroundService : Service() {
     private var client: VirtualDisplayClient? = null
     private var capture: VirtualDisplayCapture? = null
     private var drawer: SettingsDrawerOverlay? = null
+    private val surfaceWaitLock = Object()
 
     @Volatile private var targetPackage: String? = null
     @Volatile private var captureSource: CaptureSource = CaptureSource.SHIZUKU
+    @Volatile private var engine: FrameGenEngine = FrameGenEngine.LSFG
     @Volatile private var displayId: Int = -1
     @Volatile private var displayW: Int = 0
     @Volatile private var displayH: Int = 0
@@ -60,9 +66,18 @@ class LsfgForegroundService : Service() {
     @Volatile private var autoTuneRequested: Boolean = false
     @Volatile private var autoTunePkg: String? = null
     @Volatile private var autoTunePrompt: AutoTunePrompt? = null
+    @Volatile private var autoTuneOffered: Boolean = false
     @Volatile private var benchmarkRequested: Boolean = false
     @Volatile private var benchmarkStarted: Boolean = false
     private var benchmarkProgressPoller: Runnable? = null
+
+    // Frayxel pipeline state (only used when engine == FRAYXEL)
+    private var frayxelHandle: Long = 0L
+    @Volatile private var frayxelConfigured: Boolean = false
+    @Volatile private var frayxelBypass: Boolean = false
+    private var frayxelOutputSurface: Surface? = null
+    private var frayxelOutputViewW: Int = 0
+    private var frayxelOutputViewH: Int = 0
 
     private val fpsCounterEnabled = AtomicBoolean(false)
     private val frameGraphEnabled = AtomicBoolean(false)
@@ -117,6 +132,7 @@ class LsfgForegroundService : Service() {
         sessionRunning = true
         shuttingDown = false
         firstFrameSeen = false
+        autoTuneOffered = false
         displayId = -1
 
         if (AppPresets(this).switchTo(pkg)) {
@@ -127,6 +143,7 @@ class LsfgForegroundService : Service() {
             it.copy(running = true, status = "Preparing virtual display…", targetPackage = pkg)
         }
         val initial = LsfgPreferences(this).load()
+        engine = initial.frameGenEngine
         frameGraphEnabled.set(initial.frameGraphEnabled)
 
         mainHandler.post { showDrawer() }
@@ -141,7 +158,13 @@ class LsfgForegroundService : Service() {
         }
     }
 
-    private fun setupSession(pkg: String, initial: com.lsfg.android.prefs.LsfgConfig) {
+    private fun setupSession(pkg: String, initial: LsfgConfig) {
+        engine = initial.frameGenEngine
+        if (engine == FrameGenEngine.FRAYXEL) setupFrayxelSession(pkg, initial)
+        else setupLsfgSession(pkg, initial)
+    }
+
+    private fun setupLsfgSession(pkg: String, initial: LsfgConfig) {
         if (shuttingDown) return
         updateStatus("Connecting ${captureSource.prefValue} helper…")
         val c = VirtualDisplayClient(applicationContext)
@@ -187,6 +210,9 @@ class LsfgForegroundService : Service() {
         }
         attachOutputSurfaceIfAny()
         cap.setNativeInputEnabled(true)
+        if (!initial.lsfgEnabled && !autoTuneRequested) {
+            runCatching { NativeBridge.setBypass(true) }
+        }
         if (fpsCounterEnabled.get()) cap.startFpsCounter()
         if (frameGraphEnabled.get()) cap.startFrameGraph()
 
@@ -201,6 +227,169 @@ class LsfgForegroundService : Service() {
             LsfgLog.w(TAG, "launchActivity returned false; will show blank virtual display")
         }
         if (benchmarkRequested) maybeStartBenchmark()
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // Frayxel engine path
+    // ---------------------------------------------------------------------------------------
+
+    private fun setupFrayxelSession(pkg: String, initial: LsfgConfig) {
+        if (shuttingDown) return
+        updateStatus("Connecting ${captureSource.prefValue} helper…")
+        val c = VirtualDisplayClient(applicationContext)
+        client = c
+        val connectError = c.connect(captureSource)
+        if (connectError != null) {
+            reportFailure(connectError)
+            return
+        }
+        if (shuttingDown) return
+
+        val size = VirtualDisplaySizes.resolve(this, LsfgPreferences(this).load())
+        displayW = size.width
+        displayH = size.height
+        displayDpi = size.densityDpi
+        VirtualSession.update {
+            it.copy(displayWidth = size.width, displayHeight = size.height, targetPackage = pkg)
+        }
+        if (!runCatching { FrayxelNative.nativeProbe() }.getOrDefault(false)) {
+            reportFailure("Frayxel frame generation is not supported on this device")
+            return
+        }
+        frayxelBypass = !initial.lsfgEnabled && !autoTuneRequested
+        updateStatus("Waiting for display surface…")
+        val (surface, viewW, viewH) = awaitOutputSurface(8000L)
+            ?: run {
+                reportFailure("Display surface unavailable")
+                return
+            }
+        val input = startFrayxelPipeline(surface, viewW, viewH, displayW, displayH)
+        if (input == null) {
+            reportFailure("Could not start Frayxel frame generation")
+            return
+        }
+        displayId = c.createDisplay(displayW, displayH, displayDpi, input, pkg)
+        if (displayId <= 0) {
+            reportFailure("Could not create virtual display")
+            return
+        }
+        launchFrayxelTarget(c, pkg)
+        if (benchmarkRequested) maybeStartBenchmark()
+    }
+
+    private fun awaitOutputSurface(timeoutMs: Long): Triple<Surface, Int, Int>? {
+        val deadline = SystemClock.elapsedRealtime() + timeoutMs
+        synchronized(surfaceWaitLock) {
+            while (true) {
+                if (shuttingDown) return null
+                val s = VirtualSession.outputSurface
+                if (s != null && s.isValid) return Triple(s, VirtualSession.outputWidth, VirtualSession.outputHeight)
+                val remaining = deadline - SystemClock.elapsedRealtime()
+                if (remaining <= 0) return null
+                runCatching { surfaceWaitLock.wait(minOf(remaining, 200L)) }
+            }
+        }
+    }
+
+    /** Creates/configures the Frayxel pipeline and returns the Surface the virtual display renders into. */
+    private fun startFrayxelPipeline(surface: Surface, viewW: Int, viewH: Int, w: Int, h: Int): Surface? {
+        if (frayxelHandle == 0L) {
+            frayxelHandle = FrayxelNative.nativeCreate()
+            if (frayxelHandle == 0L) return null
+        }
+        applyFrayxelConfig()
+        val failure = Runnable {
+            mainHandler.post {
+                if (!shuttingDown) reportFailure("Frayxel rendering stopped unexpectedly")
+            }
+        }
+        val input = runCatching {
+            FrayxelNative.nativeConfigure(frayxelHandle, surface, w, h, failure)
+        }.getOrNull() ?: return null
+        frayxelOutputSurface = surface
+        frayxelOutputViewW = viewW
+        frayxelOutputViewH = viewH
+        frayxelConfigured = true
+        LsfgLog.i(TAG, "Frayxel pipeline configured ${w}x${h}, view ${viewW}x${viewH}")
+        return input
+    }
+
+    private fun launchFrayxelTarget(c: VirtualDisplayClient, pkg: String) {
+        if (shuttingDown) return
+        updateStatus("Launching $pkg…")
+        val component = launchComponent(pkg)
+        if (component == null) {
+            reportFailure("No launch activity for $pkg")
+            return
+        }
+        val launched = c.launchActivity(component, pkg)
+        if (!launched) LsfgLog.w(TAG, "launchActivity returned false; will show blank virtual display")
+        updateStatus("")
+        if (autoTuneRequested && !autoTuneOffered) {
+            autoTuneOffered = true
+            mainHandler.postDelayed({ if (!shuttingDown) offerAutoTune() }, 800L)
+        }
+    }
+
+    private fun reconfigureFrayxelPipeline(
+        c: VirtualDisplayClient,
+        surface: Surface,
+        viewW: Int,
+        viewH: Int,
+        relaunchIfRecreated: Boolean,
+    ) {
+        val w = displayW
+        val h = displayH
+        if (w <= 0 || h <= 0) return
+        val input = startFrayxelPipeline(surface, viewW, viewH, w, h)
+        if (input == null) {
+            reportFailure("Could not restart Frayxel frame generation")
+            return
+        }
+        var ok = if (displayId > 0) c.resizeDisplay(w, h, displayDpi, input) else false
+        if (!ok) {
+            LsfgLog.w(TAG, "resizeDisplay failed after Frayxel restart; recreating display")
+            c.releaseDisplay()
+            displayId = c.createDisplay(w, h, displayDpi, input, targetPackage.orEmpty())
+            ok = displayId > 0
+            if (ok && relaunchIfRecreated) {
+                targetPackage?.let { launchFrayxelTarget(c, it) }
+            }
+        }
+        if (!ok) reportFailure("Could not restore virtual display")
+    }
+
+    private fun refreshHzForFrayxel(cfg: LsfgConfig): Float {
+        @Suppress("DEPRECATION")
+        val display = (getSystemService(Context.WINDOW_SERVICE) as android.view.WindowManager).defaultDisplay
+        val raw = if (!cfg.vsyncAlignmentEnabled) 0f
+            else if (cfg.vsyncRefreshOverride.hz > 0) cfg.vsyncRefreshOverride.hz.toFloat()
+            else runCatching { display.supportedModes.maxOfOrNull { it.refreshRate } ?: display.refreshRate }
+                .getOrDefault(60f)
+        return if (raw > 1f) raw else 60f
+    }
+
+    private fun applyFrayxelConfig() {
+        if (engine != FrameGenEngine.FRAYXEL || frayxelHandle == 0L) return
+        val cfg = LsfgPreferences(this).loadForSession()
+        val enabled = !frayxelBypass && cfg.lsfgEnabled
+        runCatching {
+            FrayxelNative.nativeSetConfig(
+                enabled,
+                cfg.multiplier.coerceIn(2, 6),
+                cfg.frayxelMode.nativeValue,
+                refreshHzForFrayxel(cfg),
+            )
+        }.onFailure { LsfgLog.w(TAG, "Frayxel nativeSetConfig failed", it) }
+    }
+
+    private fun applyBypass(bypass: Boolean) {
+        frayxelBypass = bypass
+        if (engine == FrameGenEngine.FRAYXEL) {
+            applyFrayxelConfig()
+        } else {
+            runCatching { NativeBridge.setBypass(bypass) }
+        }
     }
 
     private fun configureNativeForSession(cfg: com.lsfg.android.prefs.LsfgConfig) {
@@ -291,9 +480,33 @@ class LsfgForegroundService : Service() {
         }
     }
 
-    fun onOutputSurfaceAvailable(surface: android.view.Surface, width: Int, height: Int) {
+    fun onOutputSurfaceAvailable(surface: Surface, width: Int, height: Int) {
+        synchronized(surfaceWaitLock) { surfaceWaitLock.notifyAll() }
         worker.execute {
             if (shuttingDown) return@execute
+            if (engine == FrameGenEngine.FRAYXEL) {
+                val c = client ?: return@execute
+                if (!frayxelConfigured) {
+                    val pkg = targetPackage ?: return@execute
+                    if (displayW <= 0 || displayH <= 0) return@execute
+                    val input = startFrayxelPipeline(surface, width, height, displayW, displayH)
+                    if (input == null) {
+                        reportFailure("Could not restart Frayxel frame generation")
+                        return@execute
+                    }
+                    displayId = c.createDisplay(displayW, displayH, displayDpi, input, pkg)
+                    if (displayId <= 0) {
+                        reportFailure("Could not recreate virtual display")
+                        return@execute
+                    }
+                    launchFrayxelTarget(c, pkg)
+                    return@execute
+                }
+                val sameSurface = surface === frayxelOutputSurface
+                if (sameSurface && width == frayxelOutputViewW && height == frayxelOutputViewH) return@execute
+                reconfigureFrayxelPipeline(c, surface, width, height, relaunchIfRecreated = !sameSurface)
+                return@execute
+            }
             if (!lsfgContextActive) {
                 // init path attaches the current VirtualSession.outputSurface itself.
                 return@execute
@@ -305,6 +518,19 @@ class LsfgForegroundService : Service() {
 
     fun onOutputSurfaceLost() {
         worker.execute {
+            if (shuttingDown) return@execute
+            if (engine == FrameGenEngine.FRAYXEL) {
+                if (frayxelHandle != 0L) {
+                    runCatching { FrayxelNative.nativeReleaseSurface(frayxelHandle) }
+                }
+                frayxelConfigured = false
+                frayxelOutputSurface = null
+                frayxelOutputViewW = 0
+                frayxelOutputViewH = 0
+                runCatching { client?.releaseDisplay() }
+                displayId = -1
+                return@execute
+            }
             runCatching { NativeBridge.setOutputSurface(null, 0, 0) }
                 .onFailure { LsfgLog.w(TAG, "setOutputSurface(lost) failed", it) }
         }
@@ -330,6 +556,10 @@ class LsfgForegroundService : Service() {
     private fun reinitLiveParams() {
         worker.execute {
             if (shuttingDown || !sessionRunning) return@execute
+            if (engine == FrameGenEngine.FRAYXEL) {
+                applyFrayxelConfig()
+                return@execute
+            }
             val w = displayW
             val h = displayH
             if (w <= 0 || h <= 0 || capture?.isAlive() != true) return@execute
@@ -358,6 +588,33 @@ class LsfgForegroundService : Service() {
             val newSize = VirtualDisplaySizes.resolve(this, LsfgPreferences(this).load())
             if (newSize.width == displayW && newSize.height == displayH && newSize.densityDpi == displayDpi) return@execute
             LsfgLog.i(TAG, "resolution change ${displayW}x${displayH} -> ${newSize.width}x${newSize.height}")
+            if (engine == FrameGenEngine.FRAYXEL) {
+                val out = VirtualSession.outputSurface
+                val viewW = VirtualSession.outputWidth
+                val viewH = VirtualSession.outputHeight
+                if (out == null || !out.isValid) {
+                    reportFailure("Display surface unavailable")
+                    return@execute
+                }
+                displayW = newSize.width
+                displayH = newSize.height
+                displayDpi = newSize.densityDpi
+                VirtualSession.update { it.copy(displayWidth = newSize.width, displayHeight = newSize.height) }
+                val input = startFrayxelPipeline(out, viewW, viewH, displayW, displayH)
+                if (input == null) {
+                    reportFailure("Could not restart Frayxel at the new resolution")
+                    return@execute
+                }
+                var ok = c.resizeDisplay(displayW, displayH, displayDpi, input)
+                if (!ok) {
+                    c.releaseDisplay()
+                    displayId = c.createDisplay(displayW, displayH, displayDpi, input, targetPackage.orEmpty())
+                    ok = displayId > 0
+                    if (ok) targetPackage?.let { launchFrayxelTarget(c, it) }
+                }
+                if (!ok) reportFailure("Could not resize virtual display")
+                return@execute
+            }
             val oldCapture = capture
             oldCapture?.setNativeInputEnabled(false)
             if (lsfgContextActive) {
@@ -417,7 +674,7 @@ class LsfgForegroundService : Service() {
         val initial = prefs.load()
         val dr = SettingsDrawerOverlay(this, initial.overlayMode)
         dr.setBypassListener { bypass ->
-            runCatching { NativeBridge.setBypass(bypass) }
+            applyBypass(bypass)
             updateStatus("")
         }
         dr.setStopOverlayListener { stopSelf() }
@@ -475,6 +732,13 @@ class LsfgForegroundService : Service() {
             worker.submit {
                 capture?.stop()
                 capture = null
+                if (frayxelHandle != 0L) {
+                    runCatching { FrayxelNative.nativeReleaseSurface(frayxelHandle) }
+                    runCatching { FrayxelNative.nativeDestroy(frayxelHandle) }
+                    frayxelHandle = 0L
+                }
+                frayxelConfigured = false
+                frayxelOutputSurface = null
                 runCatching { NativeBridge.setOutputSurface(null, 0, 0) }
                 if (lsfgContextActive) {
                     runCatching { NativeBridge.destroyContext() }
@@ -565,6 +829,10 @@ class LsfgForegroundService : Service() {
     }
 
     private fun reinitLiveParamsSync() {
+        if (engine == FrameGenEngine.FRAYXEL) {
+            applyFrayxelConfig()
+            return
+        }
         val w = displayW
         val h = displayH
         if (w <= 0 || h <= 0) return
@@ -640,11 +908,12 @@ class LsfgForegroundService : Service() {
                 done.countDown()
             }
             if (!done.await(12, TimeUnit.SECONDS)) return false
-            return lsfgContextActive && displayW > 0
+            return if (engine == FrameGenEngine.FRAYXEL) displayW > 0 && frayxelConfigured
+            else lsfgContextActive && displayW > 0
         }
 
         override fun setPaused(paused: Boolean) {
-            runCatching { NativeBridge.setBypass(paused) }
+            applyBypass(paused)
         }
 
         @Suppress("DEPRECATION")

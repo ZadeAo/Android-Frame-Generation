@@ -135,3 +135,33 @@ target_link_libraries(lsfg-android
 if(LSFG_HAVE_DXBC)
     target_link_libraries(lsfg-android PRIVATE dxbc)
 endif()
+
+# -----------------------------------------------------------------------------
+# Frayxel (FXFG) realtime Vulkan frame generation (MIT, from
+# Frayxel-Frame-Generation via the Android adaptation in xiaomiao-player).
+# Built as its own shared library and loaded by FrayxelNative on demand, so the
+# LSFG path keeps working unchanged when Frayxel is not selected.
+# -----------------------------------------------------------------------------
+set(FX_DIR "${CMAKE_CURRENT_SOURCE_DIR}/frayxel")
+set(FX_VIDEO_DIR "${CMAKE_CURRENT_SOURCE_DIR}/frayxel_video")
+add_library(frayxelvideo SHARED
+    "${FX_VIDEO_DIR}/vk_loader.cpp"
+    "${FX_VIDEO_DIR}/frayxel_glue.cpp"
+    "${FX_VIDEO_DIR}/frayxel_pipeline.cpp"
+    "${FX_VIDEO_DIR}/jni_bridge.cpp"
+    "${FX_DIR}/vk.cpp"
+)
+target_include_directories(frayxelvideo PRIVATE
+    "${FX_VIDEO_DIR}"
+    "${FX_DIR}"
+)
+target_compile_definitions(frayxelvideo PRIVATE
+    VK_NO_PROTOTYPES=1
+    VK_USE_PLATFORM_ANDROID_KHR=1
+    FX_AUTO_PAN=1
+)
+set_source_files_properties("${FX_DIR}/vk.cpp" PROPERTIES
+    COMPILE_OPTIONS "-O2"
+    COMPILE_DEFINITIONS "FXVK_BUILD=1;FX_AUTO_PAN=1;VK_NO_PROTOTYPES=1"
+)
+target_link_libraries(frayxelvideo PRIVATE log dl)

@@ -8,6 +8,8 @@ data class LsfgConfig(
     val dllDisplayName: String?,
     val shadersReady: Boolean,
     val lsfgEnabled: Boolean,
+    val frameGenEngine: FrameGenEngine,
+    val frayxelMode: FrayxelMode,
     val multiplier: Int,
     val flowScale: Float,
     val performanceMode: Boolean,
@@ -101,6 +103,29 @@ enum class CaptureSource(val prefValue: String) {
     companion object {
         fun fromPref(value: String?): CaptureSource =
             values().firstOrNull { it.prefValue == value } ?: SHIZUKU
+    }
+}
+
+/** Frame generation engine: Lossless Scaling LSFG (needs Lossless.dll) or Frayxel (no DLL). */
+enum class FrameGenEngine(val prefValue: String) {
+    LSFG("lsfg"),
+    FRAYXEL("frayxel");
+
+    companion object {
+        fun fromPref(value: String?): FrameGenEngine =
+            values().firstOrNull { it.prefValue == value } ?: LSFG
+    }
+}
+
+/** Frayxel synthesis preset. */
+enum class FrayxelMode(val prefValue: String, val nativeValue: Int) {
+    STANDARD("standard", 0),
+    BALANCED("balanced", 1),
+    PERFORMANCE("performance", 2);
+
+    companion object {
+        fun fromPref(value: String?): FrayxelMode =
+            values().firstOrNull { it.prefValue == value } ?: BALANCED
     }
 }
 
@@ -246,6 +271,8 @@ class LsfgPreferences(ctx: Context) {
         dllDisplayName = prefs.getString(KEY_DLL_NAME, null),
         shadersReady = prefs.getBoolean(KEY_SHADERS_READY, false),
         lsfgEnabled = prefs.getBoolean(KEY_LSFG_ENABLED, true),
+        frameGenEngine = FrameGenEngine.fromPref(prefs.getString(KEY_FRAME_GEN_ENGINE, null)),
+        frayxelMode = FrayxelMode.fromPref(prefs.getString(KEY_FRAYXEL_MODE, null)),
         multiplier = prefs.getInt(KEY_MULTIPLIER, 2).coerceIn(2, 8),
         flowScale = prefs.getFloat(KEY_FLOW_SCALE, 1.0f).coerceIn(0.25f, 1.0f),
         performanceMode = prefs.getBoolean(KEY_PERF, true),
@@ -376,6 +403,12 @@ class LsfgPreferences(ctx: Context) {
         .apply()
 
     fun setLsfgEnabled(value: Boolean) = prefs.edit().putBoolean(KEY_LSFG_ENABLED, value).apply()
+    fun setFrameGenEngine(value: FrameGenEngine) = prefs.edit()
+        .putString(KEY_FRAME_GEN_ENGINE, value.prefValue)
+        .apply()
+    fun setFrayxelMode(value: FrayxelMode) = prefs.edit()
+        .putString(KEY_FRAYXEL_MODE, value.prefValue)
+        .apply()
     fun setMultiplier(value: Int) = prefs.edit().putInt(KEY_MULTIPLIER, value).apply()
     fun setFlowScale(value: Float) = prefs.edit().putFloat(KEY_FLOW_SCALE, value).apply()
     fun setPerformance(value: Boolean) = prefs.edit().putBoolean(KEY_PERF, value).apply()
@@ -462,6 +495,8 @@ class LsfgPreferences(ctx: Context) {
         private const val KEY_DLL_NAME = "dll_name"
         private const val KEY_SHADERS_READY = "shaders_ready"
         internal const val KEY_LSFG_ENABLED = "lsfg_enabled"
+        internal const val KEY_FRAME_GEN_ENGINE = "frame_gen_engine"
+        internal const val KEY_FRAYXEL_MODE = "frayxel_mode"
         internal const val KEY_MULTIPLIER = "multiplier"
         internal const val KEY_FLOW_SCALE = "flow_scale"
         private const val KEY_PERF = "performance"
@@ -529,7 +564,8 @@ class LsfgPreferences(ctx: Context) {
 
         /** Everything that belongs to a per-app preset (how a game looks and runs, not app UI). */
         internal val PRESET_KEYS: List<String> = listOf(
-            KEY_LSFG_ENABLED, KEY_MULTIPLIER, KEY_FLOW_SCALE, KEY_PERF, KEY_HDR, KEY_ANTI_ARTIFACTS,
+            KEY_LSFG_ENABLED, KEY_FRAME_GEN_ENGINE, KEY_FRAYXEL_MODE,
+            KEY_MULTIPLIER, KEY_FLOW_SCALE, KEY_PERF, KEY_HDR, KEY_ANTI_ARTIFACTS,
             KEY_FRAMEGEN_FP16, KEY_CAPTURE_SCALE, KEY_OPT_PIPELINE, KEY_DIRECT_DISPLAY, KEY_LSFG4,
             KEY_NPU_POST, KEY_NPU_PRESET, KEY_NPU_UPSCALE, KEY_NPU_AMOUNT, KEY_NPU_RADIUS,
             KEY_NPU_THRESHOLD, KEY_NPU_FP16, KEY_CPU_POST, KEY_CPU_PRESET, KEY_CPU_STRENGTH,

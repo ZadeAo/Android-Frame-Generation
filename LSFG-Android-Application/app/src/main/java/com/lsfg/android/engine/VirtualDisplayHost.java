@@ -491,6 +491,8 @@ public final class VirtualDisplayHost {
         return false;
     }
 
+    // The helper runs as shell/root; hidden-API restrictions for apps do not apply there.
+    @android.annotation.SuppressLint("BlockedPrivateApi")
     private void setDisplayId(InputEvent event, int targetDisplayId) throws Exception {
         Method method = InputEvent.class.getDeclaredMethod("setDisplayId", int.class);
         method.setAccessible(true);

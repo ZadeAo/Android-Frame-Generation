@@ -56,6 +56,7 @@ import com.lsfg.android.SHOW_IMAGE_QUALITY
 import com.lsfg.android.prefs.CaptureSource
 import com.lsfg.android.autotune.AutoTuneController
 import com.lsfg.android.prefs.AppPresets
+import com.lsfg.android.prefs.FrameGenEngine
 import com.lsfg.android.prefs.LsfgPreferences
 import com.lsfg.android.session.CrashReporter
 import com.lsfg.android.session.LsfgForegroundService
@@ -200,7 +201,8 @@ fun HomeScreen(nav: NavHostController) {
         onDispose { Shizuku.removeRequestPermissionResultListener(listener) }
     }
 
-    val canStart = state.shadersReady && state.targetPackage != null
+    val canStart = (state.frameGenEngine == FrameGenEngine.FRAYXEL || state.shadersReady) &&
+        state.targetPackage != null
 
     // Auto setup ended while this screen was rebuilt: go to its result.
     LaunchedEffect(Unit) {
@@ -415,11 +417,13 @@ fun HomeScreen(nav: NavHostController) {
         StepCard(
             number = 1,
             title = stringResource(R.string.nav_dll),
-            subtitle = if (state.dllDisplayName != null)
+            subtitle = if (state.frameGenEngine == FrameGenEngine.FRAYXEL)
+                "Not required for Frayxel (only needed when using LSFG)"
+            else if (state.dllDisplayName != null)
                 state.dllDisplayName!!
             else stringResource(R.string.dll_status_none),
-            status = dllStatus,
-            statusLabel = dllLabel,
+            status = if (state.frameGenEngine == FrameGenEngine.FRAYXEL) StatusTone.Neutral else dllStatus,
+            statusLabel = if (state.frameGenEngine == FrameGenEngine.FRAYXEL) "Optional" else dllLabel,
             onClick = {
                 if (!state.legalAccepted) nav.navigate(Routes.LEGAL) else nav.navigate(Routes.DLL)
             },
@@ -447,21 +451,30 @@ fun HomeScreen(nav: NavHostController) {
         )
 
         val frameGenSummary = if (state.lsfgEnabled) {
-            buildString {
-                append("Multiplier ${state.multiplier}× · flow ${"%.2f".format(state.flowScale)}")
-                if (state.performanceMode) append(" · perf")
-                if (state.hdrMode) append(" · HDR")
-                if (state.antiArtifacts) append(" · anti-artifacts")
+            if (state.frameGenEngine == FrameGenEngine.FRAYXEL) {
+                buildString {
+                    append("Frayxel · ${state.frayxelMode.name.lowercase().replaceFirstChar { it.uppercase() }}")
+                    append(" · Multiplier ${state.multiplier.coerceIn(2, 6)}×")
+                }
+            } else {
+                buildString {
+                    append("LSFG · Multiplier ${state.multiplier}× · flow ${"%.2f".format(state.flowScale)}")
+                    if (state.performanceMode) append(" · perf")
+                    if (state.hdrMode) append(" · HDR")
+                    if (state.antiArtifacts) append(" · anti-artifacts")
+                }
             }
         } else {
-            "Off — raw capture passthrough"
+            "Off — raw passthrough"
         }
         StepCard(
             number = 4,
             title = stringResource(R.string.nav_framegen_pacing),
             subtitle = frameGenSummary,
             status = if (state.lsfgEnabled) StatusTone.Good else StatusTone.Neutral,
-            statusLabel = if (state.lsfgEnabled) "On" else "Off",
+            statusLabel = if (state.lsfgEnabled)
+                (if (state.frameGenEngine == FrameGenEngine.FRAYXEL) "Frayxel" else "LSFG")
+            else "Off",
             onClick = { nav.navigate(Routes.PARAMS_FRAMEGEN_PACING) },
         )
 

@@ -33,6 +33,8 @@ import com.lsfg.android.SHOW_IMAGE_QUALITY
 import com.lsfg.android.autotune.AutoTuneController
 import com.lsfg.android.prefs.AppPresets
 import com.lsfg.android.prefs.DrawerEdge
+import com.lsfg.android.prefs.FrameGenEngine
+import com.lsfg.android.prefs.FrayxelMode
 import com.lsfg.android.prefs.GpuPostProcessingMethod
 import com.lsfg.android.prefs.GpuPostProcessingStage
 import com.lsfg.android.prefs.LsfgPreferences
@@ -387,7 +389,7 @@ class SettingsDrawerOverlay(
         val frameGenSection = collapsibleSection(panel, "FRAME GENERATION", initiallyExpanded = true)
 
         frameGenSection.addView(switchRow(
-            label = "LSFG Frame Gen",
+            label = if (initial.frameGenEngine == FrameGenEngine.FRAYXEL) "Frayxel Frame Gen" else "LSFG Frame Gen",
             initial = initial.lsfgEnabled,
         ) {
             Log.i(TAG, "live: lsfgEnabled=$it")
@@ -396,49 +398,95 @@ class SettingsDrawerOverlay(
             bypassListener?.onBypassChanged(!it)
         })
 
-        frameGenSection.addView(switchRow(
-            label = "Performance mode",
-            initial = initial.performanceMode,
-        ) {
-            Log.i(TAG, "live: performance=$it")
-            prefs.setPerformance(it)
-            liveParamsListener?.onParamsChanged()
-        })
-        frameGenSection.addView(switchRow(
-            label = "HDR mode",
-            initial = initial.hdrMode,
-        ) {
-            Log.i(TAG, "live: hdr=$it")
-            prefs.setHdr(it)
-            liveParamsListener?.onParamsChanged()
-        })
-        frameGenSection.addView(switchRow(
-            label = "Anti-artifacts",
-            initial = initial.antiArtifacts,
-        ) {
-            Log.i(TAG, "live: antiArtifacts=$it")
-            prefs.setAntiArtifacts(it)
-            NativeBridge.setAntiArtifacts(it)
-        })
-
-        // FP16 frame-gen shaders — only show when the GPU supports shaderFloat16
-        // and the FP16 SPIR-V cache has been populated (same gate the in-app
-        // Params screen uses). Toggling requires a context re-init because
-        // shader modules are bound at LSFG_3_X::initialize time, hence the
-        // liveParamsListener call.
-        val fp16CacheDir = File(ctx.filesDir, "spirv").absolutePath
-        val fp16Available = runCatching {
-            NativeBridge.isFramegenFp16Supported(fp16CacheDir)
-        }.getOrDefault(false)
-        if (fp16Available) {
+        if (initial.frameGenEngine == FrameGenEngine.FRAYXEL) {
+            // Frayxel synthesis mode (standard / balanced / performance), live-applied.
+            val modeRow = LinearLayout(ctx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(4), 0, dp(10))
+            }
+            val modeItems = listOf(
+                FrayxelMode.STANDARD to "Standard",
+                FrayxelMode.BALANCED to "Balanced",
+                FrayxelMode.PERFORMANCE to "Performance",
+            )
+            val modeButtons = mutableListOf<Pair<Button, FrayxelMode>>()
+            fun paintModes(selected: FrayxelMode) {
+                modeButtons.forEach { (btn, mode) ->
+                    val isSel = mode == selected
+                    btn.setTextColor(if (isSel) COLOR_PANEL_BG else COLOR_ON_SURFACE)
+                    (btn.background as? GradientDrawable)?.setColor(if (isSel) COLOR_PRIMARY else COLOR_CHIP_BG)
+                }
+            }
+            modeItems.forEach { (mode, label) ->
+                val btn = Button(ctx).apply {
+                    text = label
+                    isAllCaps = false
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dp(10).toFloat()
+                    }
+                    setPadding(dp(2), dp(4), dp(2), dp(4))
+                    stateListAnimator = null
+                    setOnClickListener {
+                        prefs.setFrayxelMode(mode)
+                        paintModes(mode)
+                        liveParamsListener?.onParamsChanged()
+                    }
+                }
+                val lp = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+                    .apply { leftMargin = if (modeRow.childCount == 0) 0 else dp(6) }
+                modeRow.addView(btn, lp)
+                modeButtons += btn to mode
+            }
+            paintModes(initial.frayxelMode)
+            frameGenSection.addView(modeRow)
+        } else {
             frameGenSection.addView(switchRow(
-                label = "FP16 frame-gen shaders",
-                initial = initial.framegenFp16,
+                label = "Performance mode",
+                initial = initial.performanceMode,
             ) {
-                Log.i(TAG, "live: framegenFp16=$it")
-                prefs.setFramegenFp16(it)
+                Log.i(TAG, "live: performance=$it")
+                prefs.setPerformance(it)
                 liveParamsListener?.onParamsChanged()
             })
+            frameGenSection.addView(switchRow(
+                label = "HDR mode",
+                initial = initial.hdrMode,
+            ) {
+                Log.i(TAG, "live: hdr=$it")
+                prefs.setHdr(it)
+                liveParamsListener?.onParamsChanged()
+            })
+            frameGenSection.addView(switchRow(
+                label = "Anti-artifacts",
+                initial = initial.antiArtifacts,
+            ) {
+                Log.i(TAG, "live: antiArtifacts=$it")
+                prefs.setAntiArtifacts(it)
+                NativeBridge.setAntiArtifacts(it)
+            })
+
+            // FP16 frame-gen shaders — only show when the GPU supports shaderFloat16
+            // and the FP16 SPIR-V cache has been populated (same gate the in-app
+            // Params screen uses). Toggling requires a context re-init because
+            // shader modules are bound at LSFG_3_X::initialize time, hence the
+            // liveParamsListener call.
+            val fp16CacheDir = File(ctx.filesDir, "spirv").absolutePath
+            val fp16Available = runCatching {
+                NativeBridge.isFramegenFp16Supported(fp16CacheDir)
+            }.getOrDefault(false)
+            if (fp16Available) {
+                frameGenSection.addView(switchRow(
+                    label = "FP16 frame-gen shaders",
+                    initial = initial.framegenFp16,
+                ) {
+                    Log.i(TAG, "live: framegenFp16=$it")
+                    prefs.setFramegenFp16(it)
+                    liveParamsListener?.onParamsChanged()
+                })
+            }
         }
 
         frameGenSection.addView(sectionSpacer(8))
@@ -455,17 +503,18 @@ class SettingsDrawerOverlay(
                 valueView = multiplierValue,
             ),
         )
+        val maxMultiplier = if (initial.frameGenEngine == FrameGenEngine.FRAYXEL) 6 else 8
         frameGenSection.addView(SeekBar(ctx).apply {
-            max = 6
-            progress = (initial.multiplier - 2).coerceIn(0, 6)
+            max = maxMultiplier - 2
+            progress = (initial.multiplier - 2).coerceIn(0, maxMultiplier - 2)
             progressDrawable = buildSeekTrack()
             thumb = buildSeekThumb()
             splitTrack = false
             var dragging = false
-            var pendingMultiplier = initial.multiplier
+            var pendingMultiplier = initial.multiplier.coerceIn(2, maxMultiplier)
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(seekBar: SeekBar?, p: Int, fromUser: Boolean) {
-                    val m = (p + 2).coerceIn(2, 8)
+                    val m = (p + 2).coerceIn(2, maxMultiplier)
                     multiplierValue.text = "${m}×"
                     if (fromUser) {
                         pendingMultiplier = m
@@ -492,6 +541,7 @@ class SettingsDrawerOverlay(
 
         frameGenSection.addView(sectionSpacer(10))
 
+        if (initial.frameGenEngine != FrameGenEngine.FRAYXEL) {
         val flowValue = TextView(ctx).apply {
             setTextColor(COLOR_PRIMARY)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
@@ -534,6 +584,7 @@ class SettingsDrawerOverlay(
                 }
             })
         })
+        }
 
         panel.addView(divider())
 
